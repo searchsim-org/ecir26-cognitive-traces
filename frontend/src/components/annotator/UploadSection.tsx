@@ -90,7 +90,7 @@ export function UploadSection({ onUploadComplete }: UploadSectionProps) {
                 Drag and drop your file here, or click to browse
               </p>
               <p className="text-gray-500">
-                Supported formats: CSV, JSON, XML (Max 100MB)
+                Supported formats: CSV, JSON, XML (Max 25MB)
               </p>
             </>
           )}

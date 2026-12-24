@@ -19,8 +19,8 @@ export function ExportSection({ jobId, datasetName }: ExportSectionProps) {
       toast.loading(`Preparing ${format.toUpperCase()} export...`, { id: 'export' })
       
       const response = format === 'csv' 
-        ? await api.exportCsv({ dataset: datasetName })
-        : await api.exportJson({ dataset: datasetName })
+        ? await api.exportCsv({ job_id: jobId })
+        : await api.exportJson({ job_id: jobId })
       
       // Create blob and download
       const blob = new Blob([response.data], { 

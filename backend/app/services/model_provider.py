@@ -2,10 +2,14 @@
 Service for managing LLM model providers and retrieving available models
 """
 
+import asyncio
+
 import anthropic
 import openai
 from typing import List, Dict, Any, Optional
 import httpx
+
+from app.core.guards import bounded_async_client, plain_error, public_url
 import os
 
 
@@ -96,7 +100,7 @@ class ModelProvider:
             ]
             return models
         except Exception as e:
-            print(f"Error fetching Anthropic models: {e}")
+            print(f"Error fetching Anthropic models: {plain_error(e)}")
             return []
     
     @staticmethod
@@ -105,8 +109,8 @@ class ModelProvider:
         try:
             # If API key provided, fetch from API
             if api_key:
-                client = openai.OpenAI(api_key=api_key)
-                models_response = client.models.list()
+                async with asyncio.timeout(30), openai.AsyncOpenAI(api_key=api_key, timeout=10.0) as client:
+                    models_response = await client.models.list()
                 all_models = [m.id for m in models_response.data]
                 
                 # Filter to only chat models we care about
@@ -176,7 +180,7 @@ class ModelProvider:
             return models
             
         except Exception as e:
-            print(f"Error fetching OpenAI models: {e}")
+            print(f"Error fetching OpenAI models: {plain_error(e)}")
             # Return default list on error
             return [
                 {
@@ -245,7 +249,7 @@ class ModelProvider:
             return models
             
         except Exception as e:
-            print(f"Error fetching Google models: {e}")
+            print(f"Error fetching Google models: {plain_error(e)}")
             return []
     
     @staticmethod
@@ -302,15 +306,15 @@ class ModelProvider:
             return models
             
         except Exception as e:
-            print(f"Error fetching Mistral models: {e}")
+            print(f"Error fetching Mistral models: {plain_error(e)}")
             return []
     
     @staticmethod
     async def get_ollama_models(base_url: str = "http://localhost:11434") -> List[Dict[str, Any]]:
         """Get available Ollama models from local instance"""
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                response = await client.get(f"{base_url}/api/tags")
+            async with asyncio.timeout(30), bounded_async_client(timeout=5.0) as client:
+                response = await client.get(f"{await asyncio.to_thread(public_url, base_url)}/api/tags")
                 
                 if response.status_code == 200:
                     data = response.json()
@@ -336,10 +340,10 @@ class ModelProvider:
                     return []
                     
         except httpx.ConnectError:
-            print(f"Ollama not reachable at {base_url}. Make sure Ollama is running.")
+            print("Ollama not reachable. Make sure Ollama is running.")
             return []
         except Exception as e:
-            print(f"Error fetching Ollama models: {e}")
+            print(f"Error fetching Ollama models: {plain_error(e)}")
             return []
     
     @staticmethod

@@ -49,6 +49,16 @@ class Settings(BaseSettings):
         description="Shared secret used to verify HS256 JWTs minted by the NextAuth frontend",
     )
 
+    ALLOW_LOCAL_MODELS: bool = Field(
+        default=True,
+        description="Let visitors use model servers on this machine and its network (local development only)",
+    )
+
+    SIMILARITY_MODEL_DIR: str = Field(
+        default="models/all-MiniLM-L6-v2",
+        description="Folder of the sentence model for the disagreement score; filled at the first use when it is empty",
+    )
+
     # Redis
     REDIS_URL: str = Field(default="redis://localhost:6379/0", description="Redis URL")
     
@@ -57,8 +67,13 @@ class Settings(BaseSettings):
     CELERY_RESULT_BACKEND: str = Field(default="redis://localhost:6379/2", description="Celery result backend")
     
     # File Upload
-    MAX_UPLOAD_SIZE: int = 100 * 1024 * 1024  # 100MB
+    MAX_UPLOAD_SIZE: int = 25 * 1024 * 1024  # 25MB
     UPLOAD_DIR: str = "uploads"
+    
+    # On a public server: uploads and results are kept up to this size, the oldest are deleted when something new comes.
+    # 0 (the default) never deletes. What is older than DATA_KEEP_BEFORE (a day, 2027-01-01) is always kept.
+    DATA_BUDGET_MB: int = 0
+    DATA_KEEP_BEFORE: str = ""
     
     # Annotation Settings
     BATCH_SIZE: int = 50

@@ -1,7 +1,7 @@
 from typing import Optional
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.db.models import LlmConfigPreset
@@ -16,6 +16,12 @@ def list_for_user(db: Session, user_id: UUID) -> list[LlmConfigPreset]:
             .order_by(LlmConfigPreset.updated_at.desc())
         )
     )
+
+
+def is_full(db: Session, user_id: UUID) -> bool:
+    """50 for each account and 2000 in all: at most 100 MB in the database."""
+    count = select(func.count()).select_from(LlmConfigPreset)
+    return db.scalar(count.where(LlmConfigPreset.user_id == user_id)) >= 50 or db.scalar(count) >= 2000
 
 
 def get(db: Session, preset_id: UUID, user_id: UUID) -> Optional[LlmConfigPreset]:

@@ -2,76 +2,40 @@
 Model management endpoints
 """
 
-from fastapi import APIRouter, Query
+import asyncio
+
+from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel
 from typing import Optional, Dict, Any
+from app.core.guards import bounded_async_client, public_url
 from app.services.model_provider import ModelProvider
 
 router = APIRouter()
 
 
-@router.get("/available")
-async def get_available_models(
-    anthropic_key: Optional[str] = Query(None, description="Anthropic API key for validation"),
-    openai_key: Optional[str] = Query(None, description="OpenAI API key for validation"),
-    google_key: Optional[str] = Query(None, description="Google API key for validation"),
-    mistral_key: Optional[str] = Query(None, description="Mistral API key for validation"),
-    ollama_url: Optional[str] = Query("http://localhost:11434", description="Ollama base URL"),
-    include_ollama: bool = Query(True, description="Include Ollama models")
-) -> Dict[str, Any]:
+class AvailableModelsRequest(BaseModel):
+    """The keys come in the body of the request."""
+    anthropic_key: Optional[str] = None
+    openai_key: Optional[str] = None
+    google_key: Optional[str] = None
+    mistral_key: Optional[str] = None
+    ollama_url: str = "http://localhost:11434"
+    include_ollama: bool = True
+
+
+@router.post("/available")
+async def get_available_models(request: AvailableModelsRequest) -> Dict[str, Any]:
     """
     Get all available models from all providers.
     Only returns cost-efficient models suitable for cognitive annotation tasks.
     """
-    models = await ModelProvider.get_all_models(
-        anthropic_key=anthropic_key,
-        openai_key=openai_key,
-        google_key=google_key,
-        mistral_key=mistral_key,
-        ollama_url=ollama_url,
-        include_ollama=include_ollama
-    )
+    models = await ModelProvider.get_all_models(**request.model_dump())
     
     return {
         'models': models,
         'recommended': ModelProvider.get_recommended_models(),
         'total_count': sum(len(provider_models) for provider_models in models.values())
     }
-
-
-@router.get("/anthropic")
-async def get_anthropic_models(
-    api_key: Optional[str] = Query(None, description="Anthropic API key")
-):
-    """Get available Anthropic Claude models"""
-    models = await ModelProvider.get_anthropic_models(api_key)
-    return {'models': models, 'count': len(models)}
-
-
-@router.get("/openai")
-async def get_openai_models(
-    api_key: Optional[str] = Query(None, description="OpenAI API key")
-):
-    """Get available OpenAI GPT models"""
-    models = await ModelProvider.get_openai_models(api_key)
-    return {'models': models, 'count': len(models)}
-
-
-@router.get("/google")
-async def get_google_models(
-    api_key: Optional[str] = Query(None, description="Google API key")
-):
-    """Get available Google Gemini models"""
-    models = await ModelProvider.get_google_models(api_key)
-    return {'models': models, 'count': len(models)}
-
-
-@router.get("/mistral")
-async def get_mistral_models(
-    api_key: Optional[str] = Query(None, description="Mistral API key")
-):
-    """Get available Mistral AI models"""
-    models = await ModelProvider.get_mistral_models(api_key)
-    return {'models': models, 'count': len(models)}
 
 
 @router.get("/ollama")
@@ -88,11 +52,13 @@ async def get_ollama_models(
     }
 
 
+class CustomEndpointRequest(BaseModel):
+    base_url: str
+    api_key: Optional[str] = None
+
+
 @router.post("/custom/test")
-async def test_custom_endpoint(
-    base_url: str = Query(..., description="Custom endpoint base URL"),
-    api_key: Optional[str] = Query(None, description="API key if required")
-):
+async def test_custom_endpoint(request: CustomEndpointRequest):
     """
     Test custom OpenAI-compatible endpoint and discover available models.
     Acts as a proxy to avoid CORS issues.
@@ -100,7 +66,14 @@ async def test_custom_endpoint(
     import httpx
     
     # Normalize base URL
-    base_url = base_url.rstrip('/')
+    api_key = request.api_key
+    try:
+        async with asyncio.timeout(10):
+            base_url = (await asyncio.to_thread(public_url, request.base_url)).rstrip('/')
+    except TimeoutError:
+        raise HTTPException(status_code=400, detail="The address was not found")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     
     # Add /v1 if not present
     if not base_url.endswith('/v1'):
@@ -117,7 +90,7 @@ async def test_custom_endpoint(
         if api_key:
             headers['Authorization'] = f'Bearer {api_key}'
         
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with asyncio.timeout(30), bounded_async_client(timeout=10.0) as client:
             response = await client.get(models_url, headers=headers)
             response.raise_for_status()
             
@@ -146,7 +119,7 @@ async def test_custom_endpoint(
     except httpx.HTTPStatusError as e:
         raise HTTPException(
             status_code=e.response.status_code,
-            detail=f"HTTP {e.response.status_code}: {e.response.text}"
+            detail=f"The endpoint answered HTTP {e.response.status_code}"
         )
     except httpx.ConnectError:
         raise HTTPException(

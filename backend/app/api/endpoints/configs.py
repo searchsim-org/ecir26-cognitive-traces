@@ -20,6 +20,8 @@ def list_presets(user: User = Depends(get_current_user), db: Session = Depends(g
 
 @router.post("", response_model=PresetOut, status_code=status.HTTP_201_CREATED)
 def create_preset(payload: PresetIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if presets_repo.is_full(db, user.id):
+        raise HTTPException(status_code=409, detail="There is no room for more presets. Please delete one first.")
     try:
         preset = presets_repo.create(
             db, user_id=user.id, name=payload.name, description=payload.description, config_json=payload.config_json

@@ -1,6 +1,8 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   reactStrictMode: true,
+  output: 'standalone', // see deploy/site.sh
+  images: { unoptimized: true }, // pictures are served as they are in public/
   // Ensure proper server-side rendering configuration
   experimental: {
     serverActions: {

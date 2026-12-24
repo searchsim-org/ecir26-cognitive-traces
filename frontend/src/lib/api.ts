@@ -170,23 +170,7 @@ class ApiClient {
     ollama_url?: string
     include_ollama?: boolean
   }) {
-    return this.client.get('/models/available', { params })
-  }
-
-  async getAnthropicModels(apiKey?: string) {
-    return this.client.get('/models/anthropic', { params: { api_key: apiKey } })
-  }
-
-  async getOpenAIModels(apiKey?: string) {
-    return this.client.get('/models/openai', { params: { api_key: apiKey } })
-  }
-
-  async getGoogleModels(apiKey?: string) {
-    return this.client.get('/models/google', { params: { api_key: apiKey } })
-  }
-
-  async getMistralModels(apiKey?: string) {
-    return this.client.get('/models/mistral', { params: { api_key: apiKey } })
+    return this.client.post('/models/available', params ?? {})
   }
 
   async getOllamaModels(baseUrl?: string) {
@@ -198,14 +182,14 @@ class ApiClient {
   }
 
   // Export endpoints
-  async exportCsv(params?: { dataset?: string; session_ids?: string }) {
+  async exportCsv(params: { job_id: string; session_ids?: string }) {
     return this.client.get('/export/csv', {
       params,
       responseType: 'blob',
     })
   }
 
-  async exportJson(params?: { dataset?: string; session_ids?: string }) {
+  async exportJson(params: { job_id: string; session_ids?: string }) {
     return this.client.get('/export/json', {
       params,
       responseType: 'blob',

@@ -3,13 +3,30 @@ Annotation orchestrator with progress tracking, checkpoints, and incremental wri
 """
 
 import asyncio
+import csv
+import io
 import json
 import os
 from datetime import datetime
 from typing import List, Dict, Any, Optional
 from pathlib import Path
 
-from app.services.llm_agents import AnalystAgent, CriticAgent, JudgeAgent, LLMConfig
+from app.services import similarity
+from app.core.guards import free_mb, inside, plain_error, results_lock, write_file
+from app.services.config_sanitizer import strip_secrets
+from app.services.llm_agents import AnalystAgent, CriticAgent, JudgeAgent, LLMConfig, SessionHandlingStrategy
+
+
+def drop_unfinished(output_file: Path, completed_sessions) -> None:
+    """Takes sessions out of the results that the checkpoint does not know: the service stopped between the two files."""
+    done = {str(session_id) for session_id in completed_sessions}
+    with results_lock, open(output_file, newline='', encoding='utf-8') as f:
+        rows = list(csv.reader(f))
+        kept = rows[:1] + [row for row in rows[1:] if row and row[0] in done]
+        if len(kept) < len(rows):
+            text = io.StringIO(newline='')
+            csv.writer(text).writerows(kept)
+            write_file(output_file, text.getvalue())
 
 
 class AnnotationOrchestrator:
@@ -44,7 +61,6 @@ class AnnotationOrchestrator:
         self.judge = JudgeAgent(config)
         
         # For semantic similarity comparison
-        self.similarity_model = None
         self.similarity_model_loaded: bool = False
         self.similarity_model_error: Optional[str] = None
         
@@ -59,8 +75,10 @@ class AnnotationOrchestrator:
             'flagged_sessions': []
         }
         
-        # Session logs
-        self.session_logs = {}
+        # Set by the service, for the checkpoint
+        self.dataset_id: Optional[str] = None
+        self.dataset_digest: Optional[str] = None
+        self.session_ids: List[str] = []
         # Session event counts (session_id -> number of events)
         self.session_event_counts = {}
     
@@ -83,18 +101,20 @@ class AnnotationOrchestrator:
         """
         self.progress['total_sessions'] = len(sessions)
         self.progress['status'] = 'processing'
+        self.dataset_name = dataset_name
         
         # Check for existing checkpoint
-        checkpoint_path = self.checkpoint_dir / f"{job_id}_checkpoint.json"
+        checkpoint_path = inside(self.checkpoint_dir, f"{job_id}_checkpoint.json")
         completed_session_ids = set()
         
         if checkpoint_path.exists():
             checkpoint = self._load_checkpoint(checkpoint_path)
             completed_session_ids = set(checkpoint.get('completed_sessions', []))
             self.progress['completed_sessions'] = len(completed_session_ids)
+            self.progress['flagged_sessions'] = [s for s in checkpoint.get('progress', {}).get('flagged_sessions', []) if s in completed_session_ids]
         
         # Create job-specific directory
-        job_dir = self.output_dir / job_id
+        job_dir = inside(self.output_dir, job_id)
         job_dir.mkdir(parents=True, exist_ok=True)
         
         # Create logs directory for this job
@@ -102,20 +122,37 @@ class AnnotationOrchestrator:
         logs_dir.mkdir(parents=True, exist_ok=True)
         
         # Output file for incremental writing
-        output_file = job_dir / f"{dataset_name}_cognitive_traces.csv"
+        output_file = inside(job_dir, f"{dataset_name}_cognitive_traces.csv")
         
         # Write CSV header if file doesn't exist
         if not output_file.exists():
             self._write_csv_header(output_file)
+        elif checkpoint_path.exists():
+            drop_unfinished(output_file, completed_session_ids)
         
         print(f"[INFO] Output directory: {job_dir}")
         print(f"[INFO] Output file: {output_file}")
         print(f"[INFO] Logs directory: {logs_dir}")
         
+        def save():
+            # The last session and the end of the job are saved together. A completed job needs no keys any more
+            done = completed_session_ids >= {s['session_id'] for s in sessions}
+            if done:
+                self.progress.update(status='completed', current_session=None)
+            self._save_checkpoint(checkpoint_path, completed_session_ids, self.progress, keep_keys=not done)
+        
+        # From the start on, so that a job can be resumed that stops during its first session
+        save()
+        
         # Process each session
-        flagged_sessions = []
+        flagged_sessions = self.progress['flagged_sessions'].copy()
         
         for session in sessions:
+            # A nearly full disk stops the job like a visitor does: what is done is saved and it can be resumed
+            if free_mb(self.output_dir) < 100:
+                self.progress['errors'].append("Stopped: the storage of this server is full. Please tell its owner.")
+                self.progress['stop_requested'] = True
+            
             # Check if stop was requested
             if self.progress['stop_requested']:
                 print(f"[INFO] Stop requested. Stopping annotation job {job_id}")
@@ -155,23 +192,17 @@ class AnnotationOrchestrator:
                 self.progress['completed_sessions'] += 1
                 completed_session_ids.add(session_id)
                 
-                # Save checkpoint
-                self._save_checkpoint(
-                    checkpoint_path,
-                    completed_session_ids,
-                    self.progress
-                )
+                save()
                 
             except Exception as e:
-                error_msg = f"Error processing session {session_id}: {str(e)}"
+                error_msg = f"Error processing session {session_id}: {plain_error(e)}"
                 self.progress['errors'].append(error_msg)
                 print(f"[ERROR] {error_msg}")
                 continue
         
-        # Final status
-        if not self.progress['stop_requested']:
-            self.progress['status'] = 'completed'
-        self.progress['current_session'] = None
+        # A job with a failed session is not completed: it can be resumed and does that session again
+        self.progress.update(status='stopped', current_session=None)
+        save()  # makes it completed when every session is done
         
         # Create summary file
         summary = {
@@ -189,9 +220,8 @@ class AnnotationOrchestrator:
             'completed_at': datetime.now().isoformat()
         }
         
-        summary_file = job_dir / f"{dataset_name}_summary.json"
-        with open(summary_file, 'w') as f:
-            json.dump(summary, f, indent=2)
+        summary_file = inside(job_dir, f"{dataset_name}_summary.json")
+        write_file(summary_file, json.dumps(summary, indent=2))
         
         print(f"[INFO] Summary saved to: {summary_file}")
         
@@ -346,10 +376,8 @@ class AnnotationOrchestrator:
             log['max_disagreement'] = max_disagreement
             
             # Save log
-            self.session_logs[session_id] = log
-            log_file = logs_dir / f"{session_id}_log.json"
-            with open(log_file, 'w') as f:
-                json.dump(log, f, indent=2)
+            log_file = inside(logs_dir, f"{session_id}_log.json")
+            write_file(log_file, json.dumps(log, indent=2))
             
             print(f"[INFO] Saved log to: {log_file}")
             
@@ -378,23 +406,16 @@ class AnnotationOrchestrator:
         """
         try:
             # Lazy load similarity model
-            if self.similarity_model is None:
-                try:
-                    print("[DISAGREEMENT] Loading SentenceTransformer 'all-MiniLM-L6-v2'...")
-                    from sentence_transformers import SentenceTransformer
-                    self.similarity_model = SentenceTransformer('all-MiniLM-L6-v2')
-                    self.similarity_model_loaded = True
-                    self.similarity_model_error = None
-                    print("[DISAGREEMENT] SentenceTransformer loaded successfully.")
-                except Exception as load_err:
-                    self.similarity_model = None
-                    self.similarity_model_loaded = False
-                    self.similarity_model_error = str(load_err)
-                    print(f"[DISAGREEMENT][ERROR] Failed to load SentenceTransformer: {load_err}")
-                    # Early return zeros so pipeline continues without flags
-                    return [0.0] * len(analyst_decisions)
-
-            from sklearn.metrics.pairwise import cosine_similarity
+            try:
+                similarity.load()
+                self.similarity_model_loaded = True
+                self.similarity_model_error = None
+            except Exception as load_err:
+                self.similarity_model_loaded = False
+                self.similarity_model_error = str(load_err)
+                print(f"[DISAGREEMENT][ERROR] Failed to load the sentence model: {load_err}")
+                # Early return zeros so pipeline continues without flags
+                return [0.0] * len(analyst_decisions)
 
             disagreement_scores = []
 
@@ -406,9 +427,7 @@ class AnnotationOrchestrator:
                 analyst_text = analyst['justification']
                 critic_text = critic['justification']
 
-                embeddings = self.similarity_model.encode([analyst_text, critic_text])
-                similarity = cosine_similarity([embeddings[0]], [embeddings[1]])[0][0]
-                semantic_disagree = 1.0 - similarity  # Convert similarity to disagreement
+                semantic_disagree = 1.0 - similarity.similarity(analyst_text, critic_text)  # Convert similarity to disagreement
                 
                 # Combined score (weighted)
                 total_disagreement = 0.6 * label_disagree + 0.4 * semantic_disagree
@@ -439,69 +458,65 @@ class AnnotationOrchestrator:
         """Append annotated events to CSV file"""
         import csv
         
-        with open(output_file, 'a', newline='', encoding='utf-8') as f:
-            writer = csv.writer(f, quoting=csv.QUOTE_ALL)
-            
-            for event in result['annotated_events']:
-                row = [
-                    event['session_id'],
-                    event['event_id'],
-                    event['timestamp'],
-                    event['action_type'],
-                    event['content'][:500],  # Truncate long content
-                    event['cognitive_label'],
-                    event['analyst_label'],
-                    event['analyst_justification'][:500],
-                    event['critic_label'],
-                    event['critic_agreement'],
-                    event['critic_justification'][:500],
-                    event['judge_justification'][:500],
-                    event['confidence_score'],
-                    event['disagreement_score'],
-                    event.get('flagged_for_review', False),
-                    # New versioning/audit columns (with safe defaults)
-                    event.get('user_override', False),
-                    event.get('override_version', 1),
-                    event.get('override_timestamp', datetime.now().isoformat())
-                ]
-                writer.writerow(row)
+        rows = io.StringIO(newline='')
+        writer = csv.writer(rows, quoting=csv.QUOTE_ALL)
+        for event in result['annotated_events']:
+            row = [
+                event['session_id'],
+                event['event_id'],
+                event['timestamp'],
+                event['action_type'],
+                event['content'][:500],  # Truncate long content
+                event['cognitive_label'],
+                event['analyst_label'],
+                event['analyst_justification'][:500],
+                event['critic_label'],
+                event['critic_agreement'],
+                event['critic_justification'][:500],
+                event['judge_justification'][:500],
+                event['confidence_score'],
+                event['disagreement_score'],
+                event.get('flagged_for_review', False),
+                # New versioning/audit columns (with safe defaults)
+                event.get('user_override', False),
+                event.get('override_version', 1),
+                event.get('override_timestamp', datetime.now().isoformat())
+            ]
+            writer.writerow(row)
+        
+        with results_lock:
+            size = output_file.stat().st_size
+            try:
+                with open(output_file, 'a', newline='', encoding='utf-8') as f:
+                    f.write(rows.getvalue())
+            except OSError:
+                os.truncate(output_file, size)  # no half session in the results: it is done again after a resume
+                raise
     
     def _save_checkpoint(
         self,
         checkpoint_path: Path,
         completed_sessions: set,
-        progress: Dict[str, Any]
+        progress: Dict[str, Any],
+        keep_keys: bool = True
     ):
         """Save checkpoint for recovery"""
-        # Save config as dict for restoration
-        config_dict = {
-            'analyst_model': self.config.analyst_model,
-            'critic_model': self.config.critic_model,
-            'judge_model': self.config.judge_model,
-            'anthropic_api_key': self.config.anthropic_api_key,
-            'openai_api_key': self.config.openai_api_key,
-            'google_api_key': self.config.google_api_key,
-            'mistral_api_key': self.config.mistral_api_key,
-            'ollama_base_url': self.config.ollama_base_url,
-            'custom_endpoints': self.config.custom_endpoints,  # Save custom endpoints!
-            'enable_fallback': self.config.enable_fallback,
-            'fallback_analyst_model': self.config.fallback_analyst_model,
-            'fallback_critic_model': self.config.fallback_critic_model,
-            'fallback_judge_model': self.config.fallback_judge_model,
-            'session_strategy': self.config.session_strategy.value if hasattr(self.config.session_strategy, 'value') else str(self.config.session_strategy),
-            'temperature': self.config.temperature,
-            'window_size': self.config.window_size,
-        }
+        # All settings, for make_config after a restart
+        config_dict = {name: value for name, value in vars(self.config).items() if name != 'custom_endpoint_map'}
+        config_dict['session_strategy'] = SessionHandlingStrategy(self.config.session_strategy).value
         
         checkpoint = {
+            'dataset_id': self.dataset_id,
+            'dataset_digest': self.dataset_digest,
+            'dataset_name': self.dataset_name,
+            'session_ids': self.session_ids,
             'completed_sessions': list(completed_sessions),
             'progress': progress,
-            'config': config_dict,
+            'config': config_dict if keep_keys else strip_secrets(config_dict),
             'timestamp': datetime.now().isoformat()
         }
         
-        with open(checkpoint_path, 'w') as f:
-            json.dump(checkpoint, f, indent=2)
+        write_file(checkpoint_path, json.dumps(checkpoint, indent=2))
     
     def _load_checkpoint(self, checkpoint_path: Path) -> Dict[str, Any]:
         """Load checkpoint"""
@@ -514,19 +529,12 @@ class AnnotationOrchestrator:
     
     def get_session_log(self, session_id: str, job_id: str) -> Optional[Dict[str, Any]]:
         """Get log for specific session"""
-        # First check in-memory logs
-        if session_id in self.session_logs:
-            return self.session_logs[session_id]
-        
-        # Try to load from file if not in memory
         # New structure: data/{job_id}/logs/{session_id}_log.json
-        log_file = self.output_dir / job_id / "logs" / f"{session_id}_log.json"
+        log_file = inside(self.output_dir, job_id, "logs", f"{session_id}_log.json")
         if log_file.exists():
             try:
                 with open(log_file, 'r') as f:
-                    log = json.load(f)
-                    self.session_logs[session_id] = log  # Cache it
-                    return log
+                    return json.load(f)
             except Exception as e:
                 print(f"Error loading log file {log_file}: {e}")
                 return None

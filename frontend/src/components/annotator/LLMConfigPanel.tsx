@@ -345,15 +345,10 @@ export function LLMConfigPanel({ onConfigComplete }: LLMConfigPanelProps) {
     setIsTestingEndpoint(true)
     try {
       // Use backend proxy to avoid CORS issues
-      const params = new URLSearchParams({
-        base_url: newEndpoint.base_url
+      const response = await api.post('/models/custom/test', {
+        base_url: newEndpoint.base_url,
+        api_key: newEndpoint.api_key || undefined,
       })
-      
-      if (newEndpoint.api_key) {
-        params.append('api_key', newEndpoint.api_key)
-      }
-
-      const response = await api.post(`/models/custom/test?${params.toString()}`)
       const data = response.data
 
       if (!data.success || !data.models || data.models.length === 0) {

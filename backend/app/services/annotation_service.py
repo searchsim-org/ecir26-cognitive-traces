@@ -2,6 +2,7 @@
 Service for handling annotation operations
 """
 
+import hashlib
 import uuid
 import asyncio
 import threading
@@ -10,10 +11,41 @@ from pathlib import Path
 from typing import Dict, Any, List, Optional, Callable
 from fastapi import UploadFile
 
+from app.core.config import settings
+from app.core.guards import MAX_KEPT_DATASETS, in_use, inside, make_room, make_space, plain_error
 from app.schemas.annotation import AnnotationRequest, BatchAnnotationRequest
 from app.services.file_parser import FileParser
-from app.services.llm_agents import LLMConfig
+from app.services.llm_agents import LLMConfig, make_config
 from app.services.annotation_orchestrator import AnnotationOrchestrator
+
+
+def digest(sessions: List[Dict[str, Any]]) -> str:
+    """The same for the same content, whether it was just uploaded or read from its file."""
+    return hashlib.sha256(json.dumps(sessions, sort_keys=True, default=str).encode()).hexdigest()
+
+
+class Datasets(dict):
+    """Uploaded datasets by id: the last MAX_KEPT_DATASETS in memory, the others read from their file when asked for."""
+
+    def __init__(self, folder: Path):
+        super().__init__()
+        self.folder = folder
+
+    def __contains__(self, key):
+        return super().__contains__(key) or inside(self.folder, f"{key}.json").is_file()
+
+    def __missing__(self, key):
+        try:
+            with open(inside(self.folder, f"{key}.json")) as f:
+                self[key] = json.load(f)
+        except (OSError, ValueError):
+            raise KeyError(key)
+        return self[key]
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        while len(self) > MAX_KEPT_DATASETS:
+            del self[next(iter(self))]
 
 
 class AnnotationService:
@@ -22,7 +54,6 @@ class AnnotationService:
     def __init__(self):
         self.file_parser = FileParser()
         self.active_jobs = {}  # job_id -> orchestrator
-        self.uploaded_datasets = {}  # temp storage for uploaded data
         
         # Setup paths (same as orchestrator)
         backend_dir = Path(__file__).resolve().parent.parent.parent
@@ -31,9 +62,7 @@ class AnnotationService:
         self.output_dir = (project_root / "data").resolve()
         self.datasets_dir = (project_root / "data" / "uploaded_datasets").resolve()
         self.datasets_dir.mkdir(parents=True, exist_ok=True)
-        
-        # Load persisted datasets on startup
-        self._load_persisted_datasets()
+        self.uploaded_datasets = Datasets(self.datasets_dir)
     
     def _persist_dataset(self, dataset_id: str):
         """Persist dataset to disk"""
@@ -43,26 +72,17 @@ class AnnotationService:
                 json.dump(self.uploaded_datasets[dataset_id], f, indent=2, default=str)
         except Exception as e:
             print(f"Warning: Failed to persist dataset {dataset_id}: {e}")
-    
-    def _load_persisted_datasets(self):
-        """Load persisted datasets from disk on startup"""
-        try:
-            for dataset_file in self.datasets_dir.glob("*.json"):
-                try:
-                    with open(dataset_file, 'r') as f:
-                        dataset_id = dataset_file.stem
-                        self.uploaded_datasets[dataset_id] = json.load(f)
-                        print(f"Loaded persisted dataset: {dataset_id}")
-                except Exception as e:
-                    print(f"Warning: Failed to load dataset {dataset_file}: {e}")
-        except Exception as e:
-            print(f"Warning: Failed to load persisted datasets: {e}")
+            raise ValueError("The file could not be saved. Please try again later.")
     
     async def upload_dataset(self, file: UploadFile, dataset_type: str = "custom") -> Dict[str, Any]:
         """Upload and parse dataset file"""
         try:
+            make_space(self.output_dir, in_use(self.active_jobs))
+            
             # Read file content
-            content = await file.read()
+            content = await file.read(settings.MAX_UPLOAD_SIZE + 1)
+            if len(content) > settings.MAX_UPLOAD_SIZE:
+                raise ValueError(f"The file is larger than {settings.MAX_UPLOAD_SIZE // 1024 ** 2} MB")
             
             # Parse file
             parsed_data = await self.file_parser.parse_file(content, file.filename)
@@ -86,7 +106,6 @@ class AnnotationService:
                 'filename': file.filename,
                 'total_sessions': parsed_data['total_sessions'],
                 'total_events': parsed_data['total_events'],
-                'sessions': parsed_data['sessions'],
                 'dataset_info': parsed_data.get('dataset_info', {})
             }
             
@@ -107,12 +126,13 @@ class AnnotationService:
         if dataset_id not in self.uploaded_datasets:
             raise ValueError(f"Dataset {dataset_id} not found")
         
-        # Import SessionHandlingStrategy enum
-        from app.services.llm_agents import SessionHandlingStrategy
+        if resume_job_id:
+            job = await self.resume_job(str(uuid.UUID(resume_job_id)), dataset_id, llm_config, on_terminal=on_terminal)
+            return {**job, 'dataset_name': dataset_name}
         
         # Debug: Log received config
         print(f"[DEBUG] Received llm_config keys: {list(llm_config.keys())}")
-        print(f"[DEBUG] custom_endpoints in config: {llm_config.get('custom_endpoints', 'NOT PRESENT')}")
+        print(f"[DEBUG] custom_endpoints in config: {len(llm_config.get('custom_endpoints') or [])}")
         print(f"[DEBUG] Received llm_config keys: {list(llm_config.keys())}")
         print(f"[DEBUG] analyst_model: {llm_config.get('analyst_model', 'NOT SET')}")
         print(f"[DEBUG] critic_model: {llm_config.get('critic_model', 'NOT SET')}")
@@ -121,68 +141,38 @@ class AnnotationService:
         print(f"[DEBUG] has_openai_api_key: {bool(llm_config.get('openai_api_key'))}")
         print(f"[DEBUG] has_google_api_key: {bool(llm_config.get('google_api_key'))}")
         print(f"[DEBUG] has_mistral_api_key: {bool(llm_config.get('mistral_api_key'))}")
-        print(f"[DEBUG] mistral_api_key value: {repr(llm_config.get('mistral_api_key'))}")
         
-        # Create LLM config with all parameters
-        config = LLMConfig(
-            # Model selection
-            analyst_model=llm_config.get('analyst_model', 'claude-3-5-sonnet-20241022'),
-            critic_model=llm_config.get('critic_model', 'gpt-4o'),
-            judge_model=llm_config.get('judge_model', 'gpt-4o'),
-            
-            # API keys
-            anthropic_api_key=llm_config.get('anthropic_api_key'),
-            openai_api_key=llm_config.get('openai_api_key'),
-            google_api_key=llm_config.get('google_api_key'),
-            mistral_api_key=llm_config.get('mistral_api_key'),
-            ollama_base_url=llm_config.get('ollama_base_url', 'http://localhost:11434'),
-            
-            # Custom endpoints and fallback
-            custom_endpoints=llm_config.get('custom_endpoints'),
-            enable_fallback=llm_config.get('enable_fallback', False),
-            fallback_analyst_model=llm_config.get('fallback_analyst_model', 'gpt-4o-mini'),
-            fallback_critic_model=llm_config.get('fallback_critic_model', 'gpt-4o-mini'),
-            fallback_judge_model=llm_config.get('fallback_judge_model', 'gpt-4o-mini'),
-            fallback_retry_after=llm_config.get('fallback_retry_after', 5),
-            
-            # Session handling
-            session_strategy=SessionHandlingStrategy(llm_config.get('session_strategy', 'truncate')),
-            window_size=llm_config.get('window_size', 30),
-            
-            # Model parameters
-            temperature=llm_config.get('temperature', 0.7),
-            max_tokens_base=llm_config.get('max_tokens_base', 4096),
-            max_tokens_cap=llm_config.get('max_tokens_cap', 16000),
-            tokens_per_event=llm_config.get('tokens_per_event', 100),
-            
-            # Truncation limits
-            truncate_content_small=llm_config.get('truncate_content_small', 200),
-            truncate_content_medium=llm_config.get('truncate_content_medium', 150),
-            truncate_content_large=llm_config.get('truncate_content_large', 100),
-            truncate_reasoning_small=llm_config.get('truncate_reasoning_small', 300),
-            truncate_reasoning_medium=llm_config.get('truncate_reasoning_medium', 200),
-            truncate_reasoning_large=llm_config.get('truncate_reasoning_large', 150),
-            
-            # Custom prompts
-            analyst_prompt_override=llm_config.get('analyst_prompt_override'),
-            critic_prompt_override=llm_config.get('critic_prompt_override'),
-            judge_prompt_override=llm_config.get('judge_prompt_override')
-        )
+        config = make_config(llm_config)
         
         # Create orchestrator
-        job_id = resume_job_id or str(uuid.uuid4())
-        orchestrator = AnnotationOrchestrator(config)
-        self.active_jobs[job_id] = orchestrator
+        job_id = str(uuid.uuid4())
+        inside(self.output_dir, job_id, f"{dataset_name}_cognitive_traces.csv")
         
         # Get sessions
         dataset = self.uploaded_datasets[dataset_id]
         sessions = dataset['parsed_data']['sessions']
         session_ids = [s['session_id'] for s in sessions]
         
-        # Store session list for this job
-        self.uploaded_datasets[dataset_id]['job_sessions'] = session_ids
+        orchestrator = AnnotationOrchestrator(config)
         orchestrator.session_ids = session_ids  # Store in orchestrator for status retrieval
+        orchestrator.dataset_id = dataset_id
+        orchestrator.dataset_digest = digest(sessions)
+        make_room(self.active_jobs)
+        make_space(self.output_dir, [*in_use(self.active_jobs), job_id, dataset_id])
+        self.active_jobs[job_id] = orchestrator  # last, so that a job that cannot start takes no place
         
+        self._run(orchestrator, sessions, job_id, dataset_name, on_terminal)
+
+        return {
+            'job_id': job_id,
+            'status': 'started',
+            'total_sessions': len(sessions),
+            'dataset_name': dataset_name,
+            'session_ids': session_ids
+        }
+    
+    def _run(self, orchestrator, sessions, job_id, dataset_name, on_terminal):
+        orchestrator.progress['status'] = 'processing'  # before the thread starts, so that a second request finds the job running
         # Start annotation in a background thread to avoid blocking the event loop.
         # After the run ends (success or failure), invoke the optional on_terminal
         # callback so the API layer can mirror the final state into the DB.
@@ -201,7 +191,8 @@ class AnnotationService:
                     except Exception as hook_err:
                         print(f"[WARN] on_terminal hook failed (non-fatal): {hook_err}")
             except Exception as run_err:
-                print(f"[ERROR] Annotation job {job_id} crashed: {run_err}")
+                print(f"[ERROR] Annotation job {job_id} crashed: {plain_error(run_err)}")
+                orchestrator.progress['status'] = 'failed'
                 if on_terminal is not None:
                     try:
                         on_terminal(
@@ -209,7 +200,7 @@ class AnnotationService:
                             status='failed',
                             completed_sessions=0,
                             flagged_count=0,
-                            error_message=str(run_err),
+                            error_message=plain_error(run_err),
                         )
                     except Exception:
                         pass
@@ -217,14 +208,6 @@ class AnnotationService:
         thread = threading.Thread(target=_run_annotation, daemon=True)
         thread.start()
 
-        return {
-            'job_id': job_id,
-            'status': 'started',
-            'total_sessions': len(sessions),
-            'dataset_name': dataset_name,
-            'session_ids': session_ids
-        }
-    
     async def get_dataset_info(self, dataset_id: str, page: int = 1, limit: int = 10) -> Dict[str, Any]:
         """Get dataset information with paginated session preview"""
         if dataset_id not in self.uploaded_datasets:
@@ -298,7 +281,7 @@ class AnnotationService:
             progress = orchestrator.get_progress()
             
             # Get completed session IDs from checkpoint if available
-            checkpoint_path = self.checkpoint_dir / f"{job_id}_checkpoint.json"
+            checkpoint_path = inside(self.checkpoint_dir, f"{job_id}_checkpoint.json")
             completed_session_ids = []
             if checkpoint_path.exists():
                 try:
@@ -314,7 +297,7 @@ class AnnotationService:
                 try:
                     with open(checkpoint_path, 'r') as f:
                         checkpoint_data = json.load(f)
-                        has_saved_config = 'config' in checkpoint_data and checkpoint_data['config']
+                        has_saved_config = bool(checkpoint_data.get('config'))  # only whether there is one
                 except Exception:
                     pass
             
@@ -345,7 +328,7 @@ class AnnotationService:
             return status_response
         
         # Check checkpoint file for completed/stopped jobs
-        checkpoint_path = self.checkpoint_dir / f"{job_id}_checkpoint.json"
+        checkpoint_path = inside(self.checkpoint_dir, f"{job_id}_checkpoint.json")
         if checkpoint_path.exists():
             try:
                 with open(checkpoint_path, 'r') as f:
@@ -355,22 +338,11 @@ class AnnotationService:
                 completed_sessions = checkpoint.get('completed_sessions', [])
                 
                 # Check if there's a summary file (job completed)
-                job_dir = self.output_dir / job_id
+                job_dir = inside(self.output_dir, job_id)
                 summary_files = list(job_dir.glob('*_summary.json')) if job_dir.exists() else []
                 
-                # Try to get full session list from dataset
-                all_session_ids = []
-                for did, dataset in self.uploaded_datasets.items():
-                    if 'job_sessions' in dataset:
-                        # Check if this is the right dataset
-                        dataset_sessions = dataset.get('job_sessions', [])
-                        if any(sid in completed_sessions for sid in dataset_sessions[:5]):
-                            all_session_ids = dataset_sessions
-                            break
-                
-                # If we couldn't find the dataset, use completed sessions as fallback
-                if not all_session_ids:
-                    all_session_ids = completed_sessions
+                # Older checkpoints do not have the full list
+                all_session_ids = checkpoint.get('session_ids') or completed_sessions
                 
                 # Determine status based on whether all sessions are done
                 if summary_files:
@@ -378,7 +350,7 @@ class AnnotationService:
                     with open(summary_files[0], 'r') as f:
                         summary = json.load(f)
                     total_sessions = summary.get('total_sessions', len(all_session_ids))
-                    flagged_sessions = summary.get('flagged_sessions', progress.get('flagged_sessions', []))
+                    flagged_sessions = progress.get('flagged_sessions', summary.get('flagged_sessions', []))  # a resumed job writes its summary only at its end
                     
                     # Check if truly completed (all sessions done)
                     if len(completed_sessions) >= total_sessions:
@@ -388,11 +360,13 @@ class AnnotationService:
                 else:
                     # Job was stopped or is incomplete
                     status = progress.get('status', 'stopped')
+                    if status.startswith('processing'):
+                        status = 'stopped'  # the service restarted, so nothing works on the job
                     total_sessions = progress.get('total_sessions', len(all_session_ids))
                     flagged_sessions = progress.get('flagged_sessions', [])
                 
                 # Check if checkpoint has saved config
-                has_saved_config = 'config' in checkpoint and checkpoint['config']
+                has_saved_config = bool(checkpoint.get('config'))
                 
                 status_response = {
                     "job_id": job_id,
@@ -432,8 +406,7 @@ class AnnotationService:
             return orchestrator.get_session_log(session_id, job_id)
         
         # Check saved log files for completed jobs
-        job_dir = self.output_dir / job_id / "logs"
-        log_file = job_dir / f"{session_id}_log.json"
+        log_file = inside(self.output_dir, job_id, "logs", f"{session_id}_log.json")
         
         if log_file.exists():
             try:
@@ -476,7 +449,7 @@ class AnnotationService:
                 raise ValueError(f"Job {job_id} is already running")
         
         # Check for checkpoint
-        checkpoint_path = self.checkpoint_dir / f"{job_id}_checkpoint.json"
+        checkpoint_path = inside(self.checkpoint_dir, f"{job_id}_checkpoint.json")
         if not checkpoint_path.exists():
             raise ValueError(f"No checkpoint found for job {job_id}")
         
@@ -484,108 +457,35 @@ class AnnotationService:
         with open(checkpoint_path, 'r') as f:
             checkpoint = json.load(f)
         
-        # Find the dataset and config for this job
-        # Look for summary file to get dataset info
-        job_dir = self.output_dir / job_id
-        summary_files = list(job_dir.glob('*_summary.json')) if job_dir.exists() else []
+        # Jobs from before the checkpoint had the name of the dataset have it in their summary
+        dataset_name = checkpoint.get('dataset_name')
+        if not dataset_name:
+            summary_files = list(inside(self.output_dir, job_id).glob('*_summary.json'))
+            if not summary_files:
+                raise ValueError(f"Cannot resume job {job_id}: missing job metadata")
+            with open(summary_files[0], 'r') as f:
+                dataset_name = json.load(f).get('dataset_name', 'dataset')
         
-        if not summary_files:
-            raise ValueError(f"Cannot resume job {job_id}: missing job metadata")
+        # The dataset that the job was started with, or the same file uploaded again.
+        dataset_id = dataset_id or checkpoint.get('dataset_id')
         
-        with open(summary_files[0], 'r') as f:
-            summary = json.load(f)
-        
-        dataset_name = summary.get('dataset_name', 'dataset')
-        
-        # If dataset_id provided, use it; otherwise try to find the original dataset
-        if not dataset_id:
-            # Look through uploaded datasets for matching sessions
-            for did, dataset in self.uploaded_datasets.items():
-                if 'job_sessions' in dataset:
-                    # Check if this might be the right dataset by comparing session IDs
-                    sessions = dataset['parsed_data']['sessions']
-                    session_ids = [s['session_id'] for s in sessions]
-                    completed_sessions = set(checkpoint.get('completed_sessions', []))
-                    
-                    # If some of the completed sessions match, this is likely our dataset
-                    if any(sid in completed_sessions for sid in session_ids[:5]):  # Check first 5
-                        dataset_id = did
-                        break
-        
-        if not dataset_id:
+        if not dataset_id or dataset_id not in self.uploaded_datasets:
             raise ValueError(
                 f"Cannot resume job {job_id}: original dataset not found. "
                 "Please re-upload the dataset and provide dataset_id when resuming."
             )
         
-        if dataset_id not in self.uploaded_datasets:
-            raise ValueError(f"Dataset {dataset_id} not found. Please upload the dataset first.")
+        found = [s['session_id'] for s in self.uploaded_datasets[dataset_id]['parsed_data']['sessions']]
+        if checkpoint.get('session_ids', found) != found or not set(checkpoint.get('completed_sessions', [])) <= set(found):
+            raise ValueError("This is not the dataset that the job was started with.")
+        if checkpoint.get('dataset_digest') not in (None, digest(self.uploaded_datasets[dataset_id]['parsed_data']['sessions'])):
+            raise ValueError("The content of this dataset has changed since the job was started.")
         
-        # Get or create LLM config
-        from app.services.llm_agents import SessionHandlingStrategy
-        
-        # First, try to load config from checkpoint
-        saved_config = checkpoint.get('config', {})
-        
-        if llm_config_dict:
-            # Use provided config (override)
-            config = LLMConfig(
-                analyst_model=llm_config_dict.get('analyst_model', 'claude-3-5-sonnet-20241022'),
-                critic_model=llm_config_dict.get('critic_model', 'gpt-4o'),
-                judge_model=llm_config_dict.get('judge_model', 'gpt-4o'),
-                anthropic_api_key=llm_config_dict.get('anthropic_api_key'),
-                openai_api_key=llm_config_dict.get('openai_api_key'),
-                google_api_key=llm_config_dict.get('google_api_key'),
-                mistral_api_key=llm_config_dict.get('mistral_api_key'),
-                ollama_base_url=llm_config_dict.get('ollama_base_url', 'http://localhost:11434'),
-                custom_endpoints=llm_config_dict.get('custom_endpoints'),  # Include custom endpoints!
-                enable_fallback=llm_config_dict.get('enable_fallback', False),
-                fallback_analyst_model=llm_config_dict.get('fallback_analyst_model', 'gpt-4o-mini'),
-                fallback_critic_model=llm_config_dict.get('fallback_critic_model', 'gpt-4o-mini'),
-                fallback_judge_model=llm_config_dict.get('fallback_judge_model', 'gpt-4o-mini'),
-                session_strategy=SessionHandlingStrategy(llm_config_dict.get('session_strategy', 'truncate')),
-                temperature=llm_config_dict.get('temperature', 0.7),
-                window_size=llm_config_dict.get('window_size', 30),
-            )
-            print(f"[RESUME] Using provided LLM config")
-            if llm_config_dict.get('custom_endpoints'):
-                print(f"[RESUME] Using {len(llm_config_dict.get('custom_endpoints', []))} custom endpoints")
-        elif saved_config:
-            # Restore from checkpoint
-            config = LLMConfig(
-                analyst_model=saved_config.get('analyst_model', 'claude-3-5-sonnet-20241022'),
-                critic_model=saved_config.get('critic_model', 'gpt-4o'),
-                judge_model=saved_config.get('judge_model', 'gpt-4o'),
-                anthropic_api_key=saved_config.get('anthropic_api_key'),
-                openai_api_key=saved_config.get('openai_api_key'),
-                google_api_key=saved_config.get('google_api_key'),
-                mistral_api_key=saved_config.get('mistral_api_key'),
-                ollama_base_url=saved_config.get('ollama_base_url', 'http://localhost:11434'),
-                custom_endpoints=saved_config.get('custom_endpoints'),  # Restore custom endpoints!
-                enable_fallback=saved_config.get('enable_fallback', False),
-                fallback_analyst_model=saved_config.get('fallback_analyst_model', 'gpt-4o-mini'),
-                fallback_critic_model=saved_config.get('fallback_critic_model', 'gpt-4o-mini'),
-                fallback_judge_model=saved_config.get('fallback_judge_model', 'gpt-4o-mini'),
-                session_strategy=SessionHandlingStrategy(saved_config.get('session_strategy', 'truncate')),
-                temperature=saved_config.get('temperature', 0.7),
-                window_size=saved_config.get('window_size', 30),
-            )
-            print(f"[RESUME] Restored LLM config from checkpoint: {saved_config.get('analyst_model')}, {saved_config.get('critic_model')}, {saved_config.get('judge_model')}")
-            if saved_config.get('custom_endpoints'):
-                print(f"[RESUME] Restored {len(saved_config.get('custom_endpoints', []))} custom endpoints")
-        else:
-            # Fallback to defaults (should not happen for newer jobs)
-            print(f"[RESUME] WARNING: No config in checkpoint, using defaults")
-            config = LLMConfig(
-                analyst_model='claude-3-5-sonnet-20241022',
-                critic_model='gpt-4o',
-                judge_model='gpt-4o',
-                session_strategy=SessionHandlingStrategy('truncate'),
-            )
+        # The settings of the visitor, else those of the job
+        config = make_config(llm_config_dict or checkpoint.get('config', {}))
         
         # Create new orchestrator
         orchestrator = AnnotationOrchestrator(config)
-        self.active_jobs[job_id] = orchestrator
         
         # Reset stop flag using the proper method
         orchestrator.reset_stop_flag()
@@ -597,40 +497,13 @@ class AnnotationService:
         
         # Store session list
         orchestrator.session_ids = session_ids
+        orchestrator.dataset_id = dataset_id
+        orchestrator.dataset_digest = digest(sessions)
+        make_room(self.active_jobs)
+        make_space(self.output_dir, [*in_use(self.active_jobs), job_id, dataset_id])
+        self.active_jobs[job_id] = orchestrator  # last, so that a job that cannot start takes no place
         
-        # Start annotation in a background thread to avoid blocking the event loop.
-        # After the run ends (success or failure), invoke the optional on_terminal
-        # callback so the API layer can mirror the final state into the DB.
-        def _run_annotation():
-            try:
-                summary = asyncio.run(orchestrator.annotate_dataset(sessions, job_id, dataset_name))
-                if on_terminal is not None:
-                    try:
-                        on_terminal(
-                            job_id=job_id,
-                            status=summary.get('status', 'completed'),
-                            completed_sessions=summary.get('completed_sessions', 0),
-                            flagged_count=len(summary.get('flagged_sessions', [])),
-                            error_message=None,
-                        )
-                    except Exception as hook_err:
-                        print(f"[WARN] on_terminal hook failed (non-fatal): {hook_err}")
-            except Exception as run_err:
-                print(f"[ERROR] Annotation job {job_id} crashed: {run_err}")
-                if on_terminal is not None:
-                    try:
-                        on_terminal(
-                            job_id=job_id,
-                            status='failed',
-                            completed_sessions=0,
-                            flagged_count=0,
-                            error_message=str(run_err),
-                        )
-                    except Exception:
-                        pass
-
-        thread = threading.Thread(target=_run_annotation, daemon=True)
-        thread.start()
+        self._run(orchestrator, sessions, job_id, dataset_name, on_terminal)
         
         return {
             'job_id': job_id,

@@ -2,6 +2,9 @@
 Annotation endpoints for cognitive trace generation
 """
 
+import io
+import json
+
 from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Body
 from typing import List, Dict, Any, Optional
 from app.schemas.annotation import (
@@ -15,6 +18,7 @@ from datetime import datetime
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from app.core.guards import free_mb, inside, one_change_at_a_time, write_file
 from app.auth.deps import get_current_user_optional
 from app.db.models import User
 from app.db.repositories import runs as runs_repo
@@ -136,6 +140,8 @@ async def start_annotation_job(
     - dataset_name: Name for output files (optional)
     - resume_job_id: Job ID to resume from checkpoint (optional)
     """
+    if len(request.llm_config.model_dump_json()) > 200_000:
+        raise HTTPException(status_code=413, detail="The configuration is too large")
     try:
         on_terminal = _make_terminal_hook() if current_user is not None else None
         result = await annotation_service.start_annotation_job(
@@ -223,6 +229,8 @@ async def resume_job(
     try:
         dataset_id = request.dataset_id if request else None
         llm_config = request.llm_config.model_dump() if request and request.llm_config else None
+        if len(json.dumps(llm_config, default=str)) > 200_000:
+            raise HTTPException(status_code=413, detail="The configuration is too large")
         result = await annotation_service.resume_job(
             job_id, dataset_id, llm_config, on_terminal=_make_terminal_hook()
         )
@@ -388,7 +396,7 @@ Provide ONLY the JSON array, no additional text."""
     }
 
 
-@router.post("/job/{job_id}/session/{session_id}/resolve")
+@router.post("/job/{job_id}/session/{session_id}/resolve", dependencies=[Depends(one_change_at_a_time)])
 async def resolve_session_annotation(
     job_id: str,
     session_id: str,
@@ -411,6 +419,8 @@ async def resolve_session_annotation(
         
         if not label:
             raise HTTPException(status_code=400, detail="label is required")
+        if free_mb(annotation_service.output_dir) < 50:
+            raise HTTPException(status_code=507, detail="The storage of this server is full. Please tell its owner.")
 
         # Try to get log from active job first
         log = None
@@ -420,12 +430,16 @@ async def resolve_session_annotation(
         
         # If not in active jobs, load from saved log file
         if not log:
-            log_file = annotation_service.output_dir / job_id / "logs" / f"{session_id}_log.json"
+            log_file = inside(annotation_service.output_dir, job_id, "logs", f"{session_id}_log.json")
             if not log_file.exists():
                 raise HTTPException(status_code=404, detail=f"Log not found for session {session_id} in job {job_id}")
             
             with open(log_file, 'r') as f:
                 log = json.load(f)
+
+        output_file = inside(annotation_service.output_dir, job_id, f"{dataset_name}_cognitive_traces.csv")
+        if not output_file.exists():
+            raise HTTPException(status_code=404, detail="No results found for this job and dataset name")
 
         # Overwrite flagged events' cognitive_label with user label and add metadata
         updated_count = 0
@@ -447,17 +461,11 @@ async def resolve_session_annotation(
         print(f"RESOLVE: Session {session_id} - Updated {updated_count} events in log. Flagged IDs: {flagged_event_ids}")
 
         # Persist back to log file
-        log_file = annotation_service.output_dir / job_id / "logs" / f"{session_id}_log.json"
+        log_file = inside(annotation_service.output_dir, job_id, "logs", f"{session_id}_log.json")
         log_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(log_file, 'w') as f:
-            json.dump(log, f, indent=2)
-
-        # Update session log in active orchestrator if available
-        if job_id in annotation_service.active_jobs:
-            annotation_service.active_jobs[job_id].session_logs[session_id] = log
+        write_file(log_file, json.dumps(log, indent=2))
 
         # Update CSV file
-        output_file = annotation_service.output_dir / job_id / f"{dataset_name}_cognitive_traces.csv"
         if output_file.exists():
             # Read existing CSV, find and update the session rows, then rewrite
             import csv
@@ -524,10 +532,11 @@ async def resolve_session_annotation(
             
             # Rewrite CSV with updated data
             if rows and fieldnames:
-                with open(output_file, 'w', encoding='utf-8', newline='') as f:
-                    writer = csv.DictWriter(f, fieldnames=fieldnames)
-                    writer.writeheader()
-                    writer.writerows(rows)
+                text = io.StringIO(newline='')
+                writer = csv.DictWriter(text, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(rows)
+                write_file(output_file, text.getvalue())
                 
                 print(f"CSV UPDATE: Updated {updated_csv_count} events for session {session_id} in {output_file}")
             else:

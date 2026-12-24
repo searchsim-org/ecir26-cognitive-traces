@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.api import router as api_router
 from app.core.config import settings
+from app.core.guards import BodyLimit
 
 app = FastAPI(
     title="Cognitive Traces API",
@@ -14,6 +15,8 @@ app = FastAPI(
     docs_url="/api/docs",
     redoc_url="/api/redoc",
 )
+
+app.add_middleware(BodyLimit)
 
 # Configure CORS
 app.add_middleware(

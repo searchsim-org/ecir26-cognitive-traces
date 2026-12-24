@@ -152,3 +152,15 @@ evaluation/session_outcome/results/*
 !evaluation/session_outcome/results/model_comparison.json
 evaluation/struggle_recovery/results/*
 !evaluation/struggle_recovery/results/model_comparison.json
+
+# Made by deploy/backend.sh and deploy/site.sh
+.venv.new/
+.deploy/
+site/
+site.new/
+
+# Settings, models and copies
+.env.*
+!.env.example
+backend/models/
+*.bak-*

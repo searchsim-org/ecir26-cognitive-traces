@@ -6,11 +6,14 @@ import anthropic
 import openai
 from typing import List, Dict, Any, Optional
 from enum import Enum
+import inspect
 import json
 import time
 import asyncio
 import httpx
-import google.generativeai as genai
+from urllib.parse import quote
+
+from app.core.guards import bounded_async_client, public_url
 
 
 class ModelProvider(str, Enum):
@@ -27,6 +30,14 @@ class SessionHandlingStrategy(str, Enum):
     TRUNCATE = "truncate"  # Truncate content to fit
     SLIDING_WINDOW = "sliding_window"  # Use last N events only
     FULL = "full"  # Process full session (may hit token limits)
+
+
+def make_config(values: Dict[str, Any]) -> "LLMConfig":
+    """The settings of a job, from a request or from a checkpoint. What is missing has the default of LLMConfig."""
+    known = {name: value for name, value in values.items() if name in inspect.signature(LLMConfig).parameters}
+    if 'session_strategy' in known:
+        known['session_strategy'] = SessionHandlingStrategy(known['session_strategy'])
+    return LLMConfig(**known)
 
 
 class LLMConfig:
@@ -90,12 +101,12 @@ class LLMConfig:
         self.mistral_api_key = mistral_api_key if mistral_api_key else None
         self.ollama_base_url = ollama_base_url
         
-        # Debug: Log API key status (first 8 chars only for security)
+        # Debug: Log API key status (never the key itself)
         print(f"[LLMConfig] API Keys initialized:")
-        print(f"  - Anthropic: {'***' + self.anthropic_api_key[:8] if self.anthropic_api_key else 'NOT SET'}")
-        print(f"  - OpenAI: {'***' + self.openai_api_key[:8] if self.openai_api_key else 'NOT SET'}")
-        print(f"  - Google: {'***' + self.google_api_key[:8] if self.google_api_key else 'NOT SET'}")
-        print(f"  - Mistral: {'***' + self.mistral_api_key[:8] if self.mistral_api_key else 'NOT SET'}")
+        print(f"  - Anthropic: {'set' if self.anthropic_api_key else 'NOT SET'}")
+        print(f"  - OpenAI: {'set' if self.openai_api_key else 'NOT SET'}")
+        print(f"  - Google: {'set' if self.google_api_key else 'NOT SET'}")
+        print(f"  - Mistral: {'set' if self.mistral_api_key else 'NOT SET'}")
         
         # Custom endpoints
         self.custom_endpoints = custom_endpoints or []
@@ -103,7 +114,7 @@ class LLMConfig:
         self.custom_endpoint_map = {}
         print(f"[DEBUG] Building custom_endpoint_map from {len(self.custom_endpoints)} endpoints")
         for endpoint in self.custom_endpoints:
-            print(f"[DEBUG] Endpoint: {endpoint.get('name', 'unnamed')} - {endpoint.get('base_url', 'no-url')}")
+            print(f"[DEBUG] Endpoint: {endpoint.get('name', 'unnamed')}")
             for model in endpoint.get('models', []):
                 model_id = model.get('id')
                 print(f"[DEBUG]   Adding model: {model_id}")
@@ -394,18 +405,19 @@ class UniversalLLMClient:
         temp = temperature if temperature is not None else self.config.temperature
         
         try:
-            if provider == ModelProvider.ANTHROPIC:
-                response_text = await self._generate_anthropic(model, prompt, max_tokens, temp)
-            elif provider == ModelProvider.OPENAI:
-                response_text = await self._generate_openai(model, prompt, max_tokens, temp)
-            elif provider == ModelProvider.GOOGLE:
-                response_text = await self._generate_google(model, prompt, max_tokens, temp)
-            elif provider == ModelProvider.MISTRAL:
-                response_text = await self._generate_mistral(model, prompt, max_tokens, temp)
-            elif provider == ModelProvider.OLLAMA:
-                response_text = await self._generate_ollama(model, prompt, max_tokens, temp)
-            else:
-                raise ValueError(f"Unknown provider for model: {model}")
+            async with asyncio.timeout(600):  # everything together: connecting, waiting, reading, retries
+                if provider == ModelProvider.ANTHROPIC:
+                    response_text = await self._generate_anthropic(model, prompt, max_tokens, temp)
+                elif provider == ModelProvider.OPENAI:
+                    response_text = await self._generate_openai(model, prompt, max_tokens, temp)
+                elif provider == ModelProvider.GOOGLE:
+                    response_text = await self._generate_google(model, prompt, max_tokens, temp)
+                elif provider == ModelProvider.MISTRAL:
+                    response_text = await self._generate_mistral(model, prompt, max_tokens, temp)
+                elif provider == ModelProvider.OLLAMA:
+                    response_text = await self._generate_ollama(model, prompt, max_tokens, temp)
+                else:
+                    raise ValueError(f"Unknown provider for model: {model}")
             
             elapsed_time = time.time() - start_time
             return response_text, elapsed_time
@@ -413,7 +425,7 @@ class UniversalLLMClient:
         except Exception as e:
             # Record failure for custom endpoints to trigger fallback
             self._record_failure(original_model)
-            raise Exception(f"Error generating with {provider.value}: {str(e)}")
+            raise Exception(f"Error generating with {provider.value}: {str(e) or 'no complete answer after ten minutes'}")
     
     async def _generate_anthropic(self, model: str, prompt: str, max_tokens: int, temperature: float) -> str:
         """Generate using Anthropic Claude"""
@@ -434,56 +446,56 @@ class UniversalLLMClient:
         if custom_endpoint:
             # Use custom endpoint configuration
             # Ensure base_url has /v1 suffix for OpenAI compatibility
-            base_url = custom_endpoint['base_url'].rstrip('/')
+            base_url = (await asyncio.to_thread(public_url, custom_endpoint['base_url'])).rstrip('/')
             if not base_url.endswith('/v1'):
                 base_url = f"{base_url}/v1"
             
-            print(f"[Custom Endpoint] Using {base_url} for model {model}")
+            print(f"[Custom Endpoint] Using it for model {model}")
             
-            client = openai.OpenAI(
+            client = openai.AsyncOpenAI(
                 api_key=custom_endpoint.get('api_key', ''),
                 base_url=base_url,
-                timeout=300.0  # Longer timeout for large sessions (5 minutes)
+                timeout=300.0,  # Longer timeout for large sessions (5 minutes)
+                http_client=bounded_async_client(timeout=300.0)
             )
         else:
             # Use standard OpenAI
-            client = openai.OpenAI(
+            client = openai.AsyncOpenAI(
                 api_key=self.config.openai_api_key,
                 timeout=300.0  # Longer timeout for large sessions (5 minutes)
             )
         
-        # Wrap synchronous call in thread to avoid blocking
-        response = await asyncio.to_thread(
-            client.chat.completions.create,
-            model=model,
-            messages=[{"role": "user", "content": prompt}],
-            max_tokens=max_tokens,
-            temperature=temperature
-        )
+        async with client:
+            response = await client.chat.completions.create(
+                model=model,
+                messages=[{"role": "user", "content": prompt}],
+                max_tokens=max_tokens,
+                temperature=temperature
+            )
         return response.choices[0].message.content
     
     async def _generate_google(self, model: str, prompt: str, max_tokens: int, temperature: float) -> str:
         """Generate using Google Gemini"""
-        genai.configure(api_key=self.config.google_api_key)
-        model_instance = genai.GenerativeModel(model)
-        response = model_instance.generate_content(
-            prompt,
-            generation_config=genai.GenerationConfig(
-                max_output_tokens=max_tokens,
-                temperature=temperature
+        # One request with the key of this job
+        async with bounded_async_client(timeout=300.0) as client:
+            response = await client.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{quote(model, safe='')}:generateContent",
+                headers={"x-goog-api-key": self.config.google_api_key or ""},
+                json={
+                    "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                    "generationConfig": {"maxOutputTokens": max_tokens, "temperature": temperature}
+                }
             )
-        )
-        return response.text
+            response.raise_for_status()
+            return "".join(part.get("text", "") for part in response.json()["candidates"][0]["content"]["parts"])
     
     async def _generate_mistral(self, model: str, prompt: str, max_tokens: int, temperature: float) -> str:
         """Generate using Mistral AI"""
         # Validate API key
         if not self.config.mistral_api_key:
-            print(f"[Mistral] API key validation failed. Key value: {repr(self.config.mistral_api_key)}")
             raise ValueError("Mistral API key is required but not provided. Please add your Mistral API key in the configuration.")
         
         print(f"[Mistral] Using model: {model}")
-        print(f"[Mistral] Using API key: ***{self.config.mistral_api_key[:8] if len(self.config.mistral_api_key) > 8 else '***'}")
         
         # Mistral uses OpenAI-compatible API
         # Use longer timeout for large sessions (5 minutes)
@@ -538,9 +550,10 @@ class UniversalLLMClient:
     async def _generate_ollama(self, model: str, prompt: str, max_tokens: int, temperature: float) -> str:
         """Generate using local Ollama"""
         # Use longer timeout for large sessions (5 minutes)
-        async with httpx.AsyncClient(timeout=300.0) as client:
+        base_url = await asyncio.to_thread(public_url, self.config.ollama_base_url)
+        async with bounded_async_client(timeout=300.0) as client:
             response = await client.post(
-                f"{self.config.ollama_base_url}/api/generate",
+                f"{base_url}/api/generate",
                 json={
                     "model": model,
                     "prompt": prompt,

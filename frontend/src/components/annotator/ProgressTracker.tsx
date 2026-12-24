@@ -164,7 +164,8 @@ export function ProgressTracker({ jobId, totalSessions, sessionIds: propSessionI
       const datasetId = uploadResponse.data.dataset_id
       
       // Determine which config to use: reconfigured or original
-      const configToUse = reconfigureLlmConfig || llmConfig
+      // (after a reload of the page there is only a placeholder, and the job keeps its own settings)
+      const configToUse = reconfigureLlmConfig || (llmConfig?.exists ? undefined : llmConfig)
       
       // Resume with the uploaded dataset and LLM config (if available)
       toast.loading('Resuming with uploaded dataset...', { id: 'reupload' })

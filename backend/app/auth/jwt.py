@@ -10,6 +10,8 @@ class InvalidTokenError(Exception):
 
 
 def decode_hs256(token: str, secret: str) -> dict[str, Any]:
+    if not secret:
+        raise InvalidTokenError("NEXTAUTH_SECRET is not set")
     try:
         return jose_jwt.decode(token, secret, algorithms=["HS256"])
     except JWTError as exc:
