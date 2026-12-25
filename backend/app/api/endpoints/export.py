@@ -11,6 +11,7 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import Response
 
+from app.api.endpoints.annotations import annotation_service
 from app.core.guards import inside
 
 router = APIRouter()
@@ -59,7 +60,9 @@ async def export_json(
     """
     Export the summary report of a job (metadata and statistics) as a JSON file.
     """
-    summary = json.loads(_job_file(job_id, "_summary.json"))
+    summary = annotation_service.get_report(job_id)
+    if summary is None:
+        summary = json.loads(_job_file(job_id, "_summary.json"))
     if session_ids and 'flagged_sessions' in summary:
         wanted = [sid.strip() for sid in session_ids.split(',')]
         summary['flagged_sessions'] = [sid for sid in summary['flagged_sessions'] if sid in wanted]

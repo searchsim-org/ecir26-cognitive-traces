@@ -12,7 +12,9 @@ from typing import Dict, Any, List, Optional, Callable
 from fastapi import UploadFile
 
 from app.core.config import settings
-from app.core.guards import MAX_KEPT_DATASETS, in_use, inside, make_room, make_space, plain_error
+from app.core.guards import (
+    MAX_KEPT_DATASETS, in_use, inside, make_room, make_space, plain_error, running
+)
 from app.schemas.annotation import AnnotationRequest, BatchAnnotationRequest
 from app.services.file_parser import FileParser
 from app.services.llm_agents import LLMConfig, make_config
@@ -153,6 +155,15 @@ class AnnotationService:
         sessions = dataset['parsed_data']['sessions']
         session_ids = [s['session_id'] for s in sessions]
         
+        # A job does each id once, so it would leave out the second of two different sessions
+        first = {}
+        for s in sessions:
+            if first.setdefault(s['session_id'], s) != s:
+                raise ValueError(
+                    "Two different sessions in this file have the session_id "
+                    f"{str(s['session_id'])[:100]}. Please give each session its own."
+                )
+
         orchestrator = AnnotationOrchestrator(config)
         orchestrator.session_ids = session_ids  # Store in orchestrator for status retrieval
         orchestrator.dataset_id = dataset_id
@@ -397,6 +408,35 @@ class AnnotationService:
         
         raise ValueError(f"Job {job_id} not found")
     
+    def get_report(self, job_id: str) -> Optional[Dict[str, Any]]:
+        """
+        The summary of a job from its checkpoint, which is saved together with the last session.
+
+        The summary file comes after it, so it is missing or old when the service ends in between.
+        None for a running job and for checkpoints of earlier versions, which say less.
+        """
+        if job_id in running(self.active_jobs):
+            return None
+        try:
+            path = inside(self.checkpoint_dir, f"{job_id}_checkpoint.json")
+            checkpoint = json.loads(path.read_text())
+            progress, done = checkpoint['progress'], len(checkpoint['completed_sessions'])
+            completed = progress['status'] == 'completed'
+            return {
+                'job_id': job_id,
+                'dataset_name': checkpoint['dataset_name'],
+                'total_sessions': progress['total_sessions'],
+                'completed_sessions': done,
+                'remaining_sessions': progress['total_sessions'] - done,
+                'flagged_sessions': progress['flagged_sessions'],
+                'errors': progress['errors'],
+                'status': 'completed' if completed else 'stopped',
+                'stopped': not completed,
+                'completed_at': checkpoint['timestamp']
+            }
+        except (OSError, ValueError, KeyError):
+            return None
+
     async def get_session_log(self, job_id: str, session_id: str) -> Optional[Dict[str, Any]]:
         """Get detailed log for a specific session (from active job or saved logs)"""
         

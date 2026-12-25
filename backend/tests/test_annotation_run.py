@@ -2,12 +2,16 @@
 import asyncio
 import csv
 import json
+from types import SimpleNamespace
 
 import pytest
+from fastapi.testclient import TestClient
 
-from app.services import similarity
+from app.api.endpoints.annotations import annotation_service
+from app.main import app
+from app.services import annotation_orchestrator, similarity
 from app.services.annotation_orchestrator import AnnotationOrchestrator
-from app.services.annotation_service import digest
+from app.services.annotation_service import AnnotationService, digest
 from app.services.llm_agents import LLMConfig
 
 SESSIONS = [
@@ -87,6 +91,73 @@ def test_end_is_saved_with_the_last_session(tmp_path, monkeypatch):
     monkeypatch.setattr(AnnotationOrchestrator, "_save_checkpoint", note)
     _run(tmp_path, SESSIONS + SESSIONS[:1])  # one session is in the file twice
     assert saved == [(0, "processing", True), (1, "processing", True), (2, "completed", False), (2, "completed", False)]
+
+
+@pytest.fixture
+def report(tmp_path, monkeypatch):
+    monkeypatch.setattr(annotation_service, "output_dir", tmp_path)
+    monkeypatch.setattr(annotation_service, "checkpoint_dir", tmp_path / "checkpoints")
+    monkeypatch.setattr("app.api.endpoints.export.DATA_DIR", tmp_path)
+    return lambda: TestClient(app).get("/api/v1/export/json?job_id=job1")
+
+
+@pytest.mark.parametrize("stopped_before", [True, False])
+def test_report_is_there_without_the_summary_file(tmp_path, monkeypatch, report, stopped_before):
+    if stopped_before:
+        _run(tmp_path, stop=True)
+        assert (report().json()["status"], report().json()["remaining_sessions"]) == ("stopped", 1)
+    write = annotation_orchestrator.write_file
+
+    def full(path, text):
+        if path.name.endswith("_summary.json"):
+            raise OSError("No space left on device")
+        write(path, text)
+
+    monkeypatch.setattr(annotation_orchestrator, "write_file", full)
+    with pytest.raises(OSError):  # the job fails, so its owner sees that something is wrong
+        _run(tmp_path)
+    now = report().json()
+    assert now["status"] == "completed" and now["completed_sessions"] == 2
+    assert now["remaining_sessions"] == 0 and now["dataset_name"] == "set"
+    assert now["flagged_sessions"] == ["s1", "s2"]
+
+
+def test_report_from_the_checkpoint_says_what_the_summary_file_says(tmp_path, monkeypatch, report):
+    summary, _, _ = _run(tmp_path)
+    from_checkpoint = report().json()
+    assert set(summary) - set(from_checkpoint) == {"output_file", "checkpoint_file"}
+    assert all(summary[k] == v for k, v in from_checkpoint.items() if k != "completed_at")
+    # a running job and a checkpoint of an earlier version: the file, as it is
+    file = tmp_path / "job1" / "set_summary.json"
+    file.write_text(json.dumps({"errors": ["only in the file"]}))
+    job = SimpleNamespace(progress={"status": "processing s1"})
+    monkeypatch.setitem(annotation_service.active_jobs, "job1", job)
+    assert report().json() == {"errors": ["only in the file"]}
+    annotation_service.active_jobs.pop("job1")
+    assert report().json()["errors"] == []
+    checkpoint = tmp_path / "checkpoints" / "job1_checkpoint.json"
+    fields = json.loads(checkpoint.read_text())
+    del fields["dataset_name"]
+    checkpoint.write_text(json.dumps(fields))
+    assert report().json() == {"errors": ["only in the file"]}
+    file.unlink()
+    assert report().status_code == 404
+
+
+def test_two_different_sessions_with_one_id_do_not_start(tmp_path, monkeypatch):
+    # nothing here may tidy up the real data folder
+    monkeypatch.setattr("app.services.annotation_service.make_space", lambda *_: None)
+    service = AnnotationService()
+    service.output_dir = service.checkpoint_dir = service.datasets_dir = tmp_path
+    monkeypatch.setattr(service, "_run", lambda *_: None)
+
+    def start(sessions):
+        service.uploaded_datasets["set"] = {"parsed_data": {"sessions": sessions}}
+        return asyncio.run(service.start_annotation_job("set", {}))
+
+    with pytest.raises(ValueError, match="Two different sessions .* have the session_id s1"):
+        start(SESSIONS + [{**SESSIONS[0], "events": []}])
+    assert start(SESSIONS + SESSIONS[:1])["status"] == "started"  # the same one twice does no harm
 
 
 def test_digest_tells_datasets_apart():
